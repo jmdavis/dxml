@@ -75,6 +75,9 @@
         $(TR $(TD $(LREF SkipPI))
              $(TD A $(PHOBOS_REF Flag, std, typecons) used with $(LREF Config)
                   to tell the parser to skip processing instructions.))
+        $(TR $(TD $(LREF PreserveWhitespace))
+             $(TD A $(PHOBOS_REF Flag, std, typecons) used with $(LREF Config)
+                  to report whitespace-only text inside elements.))
         $(TR $(TD $(LREF SplitEmpty))
              $(TD A $(PHOBOS_REF Flag, std, typecons) used with $(LREF Config)
                   to configure how the parser deals with empty element tags.))
@@ -298,6 +301,10 @@ struct TextPos
 
 /++
     Used to configure how the parser works.
+
+    $(D preserveWhitespace) was appended so that existing positional arguments
+    retain their meaning. This changes the layout of Config and the list
+    of fields seen by code using reflection.
 
     See_Also:
         $(LREF makeConfig)$(BR)
@@ -536,6 +543,31 @@ struct Config
             assertThrown!XMLParsingException(range.popFront());
         }
     }
+
+    /++
+        Whether to report character data consisting entirely of whitespace
+        inside elements as $(LREF EntityType.text). This includes indentation
+        between tags. The text is returned unchanged, and the parser ignores
+        the value of the `xml:space` attribute.
+
+        Defaults to $(D PreserveWhitespace.no).
+      +/
+    auto preserveWhitespace = PreserveWhitespace.no;
+
+    ///
+    @safe unittest
+    {
+        enum config = makeConfig(PreserveWhitespace.yes);
+        auto range = parseXML!config("<Text> </Text>");
+        range.popFront();
+        assert(range.front.type == EntityType.text);
+        assert(range.front.text == " ");
+        assert(range.front.pos == TextPos(1, 7));
+        range.popFront();
+        assert(range.front.type == EntityType.elementEnd);
+        range.popFront();
+        assert(range.empty);
+    }
 }
 
 
@@ -550,6 +582,9 @@ alias SplitEmpty = Flag!"SplitEmpty";
 
 /// See_Also: $(LREF2 throwOnEntityRef, Config)
 alias ThrowOnEntityRef = Flag!"ThrowOnEntityRef";
+
+/// See_Also: $(LREF2 preserveWhitespace, Config)
+alias PreserveWhitespace = Flag!"PreserveWhitespace";
 
 
 /++
@@ -636,6 +671,9 @@ unittest
     static assert(!__traits(compiles, makeConfig("hello")));
     static assert(!__traits(compiles, makeConfig(Flag!"SomeOtherFlag".yes)));
     static assert(!__traits(compiles, makeConfig(SplitEmpty.yes, SplitEmpty.no)));
+    static assert(!__traits(compiles, makeConfig(PreserveWhitespace.yes, PreserveWhitespace.no)));
+    static assert(Config(SkipComments.yes, SkipPI.no, SplitEmpty.yes, ThrowOnEntityRef.no) ==
+                  makeConfig(SplitEmpty.yes, ThrowOnEntityRef.no, SkipComments.yes, PreserveWhitespace.no));
 }
 
 
@@ -654,6 +692,7 @@ enum simpleXML = makeConfig(SkipComments.yes, SkipPI.yes, SplitEmpty.yes);
     static assert(simpleXML.skipPI == SkipPI.yes);
     static assert(simpleXML.splitEmpty == SplitEmpty.yes);
     static assert(simpleXML.throwOnEntityRef == ThrowOnEntityRef.yes);
+    static assert(simpleXML.preserveWhitespace == PreserveWhitespace.no);
 }
 
 
@@ -708,6 +747,9 @@ enum EntityType
 
     /++
         The content of an element tag that is simple text.
+
+        Text consisting entirely of whitespace is skipped unless
+        $(LREF Config.preserveWhitespace) is set to $(D PreserveWhitespace.yes).
 
         If there is an entity other than the end tag following the text, then
         the text includes up to that entity.
@@ -2788,12 +2830,16 @@ private:
     void _parseAtContentCharData()
     {
         checkNotEmpty(_text);
-        auto orig = _text.save;
-        stripWS(_text);
-        checkNotEmpty(_text);
+        static if(config.preserveWhitespace == PreserveWhitespace.no)
+        {
+            auto orig = _text.save;
+            stripWS(_text);
+            checkNotEmpty(_text);
+        }
         if(_text.input.front != '<')
         {
-            _text = orig;
+            static if(config.preserveWhitespace == PreserveWhitespace.no)
+                _text = orig;
             _entityPos = _text.pos;
             _type = EntityType.text;
             _tagStack.sawEntity();
@@ -2889,6 +2935,54 @@ private:
                 }
             }
         }
+    }
+
+    static if(compileInTests) unittest
+    {
+        import std.algorithm.comparison : equal;
+        import std.exception : assertThrown;
+        import dxml.internal : testRangeFuncs;
+
+        enum config = makeConfig(SkipPI.yes, PreserveWhitespace.yes, SkipComments.yes);
+        enum xml = " \n<r>\t\r\n  <a/> <!--c-->\t<?p?>\r<![CDATA[ ]]><b></b> x&amp; </r>\n";
+        static foreach(func; testRangeFuncs)
+        {{
+            auto range = parseXML!config(func(xml));
+            assert(range.front.type == EntityType.elementStart);
+            range.popFront();
+            auto saved = range.save;
+            assert(range.front.pos == TextPos(2, 4));
+            assert(range.front.type == EntityType.text);
+            assert(equal(range.front.text, "\t\r\n  "));
+            range.popFront();
+            assert(range.front.type == EntityType.elementEmpty);
+            assert(range.front.pos == TextPos(3, 3));
+            range.popFront();
+            foreach(ws; [" ", "\t", "\r"])
+            {
+                assert(range.front.type == EntityType.text);
+                assert(equal(range.front.text, ws));
+                range.popFront();
+            }
+            assert(range.front.type == EntityType.cdata);
+            assert(equal(range.front.text, " "));
+            range.popFront();
+            assert(range.front.type == EntityType.elementStart);
+            range.popFront();
+            assert(range.front.type == EntityType.elementEnd);
+            range.popFront();
+            assert(range.front.type == EntityType.text);
+            assert(equal(range.front.text, " x&amp; "));
+            range.popFront();
+            assert(range.front.type == EntityType.elementEnd);
+            range.popFront();
+            assert(range.empty);
+            assert(equal(saved.front.text, "\t\r\n  "));
+            assert(walkLength(saved) == 10);
+
+            foreach(bad; ["<r> ", "<r> </a>", "<r> &bad;</r>", "<r> ]]></r>"])
+                assertThrown!XMLParsingException(walkLength(parseXML!config(func(bad))));
+        }}
     }
 
 

@@ -1034,6 +1034,48 @@ unittest
     static assert(dom.children[0].text == " comment ");
 }
 
+unittest
+{
+    import dxml.parser : parseXML;
+
+    static foreach(defaultConfig; [Config.init, simpleXML])
+    {
+        foreach(xml; ["<Text> </Text>", `<Text xml:space="preserve"> </Text>`])
+        {
+            assert(walkLength(parseXML!defaultConfig(xml)) == 2);
+            assert(parseDOM!defaultConfig(xml).children[0].children.empty);
+        }
+    }
+}
+
+@safe unittest
+{
+    import dxml.parser : PreserveWhitespace, TextPos, makeConfig, parseXML;
+
+    enum config = makeConfig(PreserveWhitespace.yes);
+    enum dom = parseDOM!config("<Text> </Text>");
+    static assert(dom.children[0].children[0].text == " ");
+
+    auto root = parseDOM!config(`<r><t>Cell</t><t xml:space="preserve"> </t><t>A2</t></r>`).children[0];
+    string value;
+    foreach(t; root.children)
+        value ~= t.children[0].text;
+    assert(value == "Cell A2");
+
+    auto range = parseXML!config("<r><t> </t><u/></r>");
+    range.popFront();
+    range.popFront();
+    auto part = parseDOM(range);
+    assert(part.children.length == 1);
+    auto space = part.children[0];
+    assert(space.type == EntityType.text);
+    assert(space.text == " ");
+    assert(space.pos == TextPos(1, 7));
+    assert(range.front.type == EntityType.elementEmpty);
+    assert(range.front.name == "u");
+    assert(walkLength(range) == 2);
+}
+
 // This is purely to provide a way to trigger the unittest blocks in DOMEntity
 // without compiling them in normally.
 private struct DOMCompileTests
